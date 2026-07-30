@@ -11,6 +11,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -28,39 +29,61 @@ public class Database {
     private static JavaPlugin plugin;
     private static Logger logger;
     private static ExecutorService executor;
-    private static volatile Thread executorThread;
+    private static final ThreadLocal<CountDownLatch> saveWorkerLifecycle = new ThreadLocal<>();
     private static boolean loadSucceeded;
     private static boolean acceptingSaves;
     private static boolean shutdownStarted;
-    private static boolean shutdownComplete;
+    private static CountDownLatch shutdownCompletion = new CountDownLatch(0);
+    private static volatile LifecycleTestHooks lifecycleTestHooks;
 
     public static void init(JavaPlugin pluginInstance) {
+        initialize(
+            pluginInstance,
+            "jdbc:sqlite:" + pluginInstance.getDataFolder() + "/" + Configuration.getString("storage.database"),
+            pluginInstance.getLogger()
+        );
+    }
+
+    static void initForTest(String databaseUrl, Logger databaseLogger) {
+        initialize(null, databaseUrl, databaseLogger);
+    }
+
+    private static void initialize(JavaPlugin pluginInstance, String databaseUrl, Logger databaseLogger) {
         synchronized (LIFECYCLE_LOCK) {
-            if (executor != null && !shutdownComplete) {
+            if (executor != null && (!executor.isTerminated() || shutdownCompletion.getCount() != 0)) {
                 throw new IllegalStateException("Database is already initialized.");
             }
             plugin = pluginInstance;
-            logger = plugin.getLogger();
-            DATABASE_URL = "jdbc:sqlite:" + plugin.getDataFolder() + "/" + Configuration.getString("storage.database");
+            logger = databaseLogger;
+            DATABASE_URL = databaseUrl;
             loadSucceeded = false;
             acceptingSaves = false;
             shutdownStarted = false;
-            shutdownComplete = false;
-            executorThread = null;
-            executor = Executors.newSingleThreadExecutor(runnable -> {
-                Thread thread = new Thread(runnable, "PixelRank database saves");
-                executorThread = thread;
-                return thread;
-            });
+            shutdownCompletion = new CountDownLatch(1);
+            executor = Executors.newSingleThreadExecutor(
+                runnable -> new Thread(runnable, "PixelRank database saves")
+            );
         }
     }
 
     public static boolean load() {
+        CountDownLatch loadLifecycle;
+        String databaseUrl;
+        Logger databaseLogger;
+        synchronized (LIFECYCLE_LOCK) {
+            if (shutdownStarted) {
+                return false;
+            }
+            loadLifecycle = shutdownCompletion;
+            databaseUrl = DATABASE_URL;
+            databaseLogger = logger;
+        }
+
         Map<String, Long> loadedMining = new HashMap<>();
         Map<String, Long> loadedPlacing = new HashMap<>();
         Map<String, Long> loadedOnlineTime = new HashMap<>();
         Map<String, Long> loadedDeaths = new HashMap<>();
-        try (Connection connection = DriverManager.getConnection(DATABASE_URL)) {
+        try (Connection connection = DriverManager.getConnection(databaseUrl)) {
             try (Statement stmt = connection.createStatement()) {
                 stmt.execute("CREATE TABLE IF NOT EXISTS mining_rank (player TEXT PRIMARY KEY, value INTEGER)");
                 stmt.execute("CREATE TABLE IF NOT EXISTS placing_rank (player TEXT PRIMARY KEY, value INTEGER)");
@@ -72,8 +95,9 @@ public class Database {
             loadTable(connection, "online_time_rank", loadedOnlineTime);
             loadTable(connection, "death_rank", loadedDeaths);
 
+            notifyBeforeLoadPublish(loadLifecycle);
             synchronized (LIFECYCLE_LOCK) {
-                if (shutdownStarted) {
+                if (shutdownCompletion != loadLifecycle || shutdownStarted) {
                     return false;
                 }
                 mining_rank.clear();
@@ -90,10 +114,13 @@ public class Database {
             return true;
         } catch (SQLException e) {
             synchronized (LIFECYCLE_LOCK) {
+                if (shutdownCompletion != loadLifecycle || shutdownStarted) {
+                    return false;
+                }
                 loadSucceeded = false;
                 acceptingSaves = false;
             }
-            logger.log(Level.SEVERE, "Could not connect to the SQLite database.", e);
+            databaseLogger.log(Level.SEVERE, "Could not connect to the SQLite database.", e);
         }
         return false;
     }
@@ -104,8 +131,17 @@ public class Database {
                 return false;
             }
             SaveSnapshot snapshot = createSnapshot();
+            CountDownLatch workerLifecycle = shutdownCompletion;
             try {
-                executor.submit(() -> saveToDatabase(snapshot));
+                executor.submit(() -> {
+                    saveWorkerLifecycle.set(workerLifecycle);
+                    try {
+                        notifyBeforeNormalSave();
+                        saveToDatabase(snapshot);
+                    } finally {
+                        saveWorkerLifecycle.remove();
+                    }
+                });
                 return true;
             } catch (RejectedExecutionException e) {
                 logger.log(Level.WARNING, "Database save was rejected during shutdown.", e);
@@ -115,30 +151,46 @@ public class Database {
     }
 
     public static void shutdown() {
-        if (Thread.currentThread() == executorThread) {
+        if (saveWorkerLifecycle.get() != null) {
             throw new IllegalStateException("Database shutdown cannot run on the save worker.");
         }
 
         boolean interrupted = false;
         ExecutorService executorToDrain;
         boolean writeFinalSnapshot;
+        CountDownLatch shutdownCompletionToWait;
+        boolean shutdownOwner;
         synchronized (LIFECYCLE_LOCK) {
             if (shutdownStarted) {
-                interrupted = waitForShutdownCompletion();
-                if (interrupted) {
-                    Thread.currentThread().interrupt();
+                shutdownCompletionToWait = shutdownCompletion;
+                executorToDrain = null;
+                writeFinalSnapshot = false;
+                shutdownOwner = false;
+            } else {
+                shutdownStarted = true;
+                acceptingSaves = false;
+                executorToDrain = executor;
+                writeFinalSnapshot = loadSucceeded;
+                shutdownCompletionToWait = shutdownCompletion;
+                shutdownOwner = true;
+
+                if (executorToDrain != null) {
+                    executorToDrain.shutdown();
                 }
-                return;
             }
+        }
 
-            shutdownStarted = true;
-            acceptingSaves = false;
-            executorToDrain = executor;
-            writeFinalSnapshot = loadSucceeded;
+        if (shutdownOwner) {
+            notifyShutdownOwnerStarted(shutdownCompletionToWait);
+        }
 
-            if (executorToDrain != null) {
-                executorToDrain.shutdown();
+        if (!shutdownOwner) {
+            interrupted = waitForShutdownCompletion(shutdownCompletionToWait);
+            notifyAfterShutdownWaiterReleased(shutdownCompletionToWait);
+            if (interrupted) {
+                Thread.currentThread().interrupt();
             }
+            return;
         }
 
         if (executorToDrain != null) {
@@ -157,10 +209,11 @@ public class Database {
                 synchronized (LIFECYCLE_LOCK) {
                     snapshot = createSnapshot();
                 }
+                notifyBeforeFinalSave();
                 saveToDatabase(snapshot);
             }
         } finally {
-            finishShutdown();
+            finishShutdown(shutdownCompletionToWait);
             if (interrupted) {
                 Thread.currentThread().interrupt();
             }
@@ -222,22 +275,117 @@ public class Database {
         );
     }
 
-    private static boolean waitForShutdownCompletion() {
+    private static boolean waitForShutdownCompletion(CountDownLatch completion) {
         boolean interrupted = false;
-        while (!shutdownComplete) {
+        notifyShutdownWaiterCaptured(completion);
+        while (completion.getCount() != 0) {
             try {
-                LIFECYCLE_LOCK.wait();
+                completion.await();
             } catch (InterruptedException e) {
+                notifyShutdownWaiterInterrupted(completion);
                 interrupted = true;
             }
         }
         return interrupted;
     }
 
-    private static void finishShutdown() {
+    private static void finishShutdown(CountDownLatch completion) {
+        try {
+            notifyBeforeShutdownCompletion(completion);
+        } finally {
+            completion.countDown();
+        }
+    }
+
+    static CountDownLatch shutdownCompletionForTest() {
         synchronized (LIFECYCLE_LOCK) {
-            shutdownComplete = true;
-            LIFECYCLE_LOCK.notifyAll();
+            return shutdownCompletion;
+        }
+    }
+
+    static void setLifecycleTestHooksForTest(LifecycleTestHooks hooks) {
+        lifecycleTestHooks = hooks;
+    }
+
+    private static void notifyShutdownWaiterCaptured(CountDownLatch completion) {
+        LifecycleTestHooks hooks = lifecycleTestHooks;
+        if (hooks != null) {
+            hooks.onShutdownWaiterCaptured(completion);
+        }
+    }
+
+    private static void notifyShutdownOwnerStarted(CountDownLatch completion) {
+        LifecycleTestHooks hooks = lifecycleTestHooks;
+        if (hooks != null) {
+            hooks.onShutdownOwnerStarted(completion);
+        }
+    }
+
+    private static void notifyAfterShutdownWaiterReleased(CountDownLatch completion) {
+        LifecycleTestHooks hooks = lifecycleTestHooks;
+        if (hooks != null) {
+            hooks.onShutdownWaiterReleased(completion);
+        }
+    }
+
+    private static void notifyShutdownWaiterInterrupted(CountDownLatch completion) {
+        LifecycleTestHooks hooks = lifecycleTestHooks;
+        if (hooks != null) {
+            hooks.onShutdownWaiterInterrupted(completion);
+        }
+    }
+
+    private static void notifyBeforeShutdownCompletion(CountDownLatch completion) {
+        LifecycleTestHooks hooks = lifecycleTestHooks;
+        if (hooks != null) {
+            hooks.beforeShutdownCompletion(completion);
+        }
+    }
+
+    private static void notifyBeforeFinalSave() {
+        LifecycleTestHooks hooks = lifecycleTestHooks;
+        if (hooks != null) {
+            hooks.beforeFinalSave();
+        }
+    }
+
+    private static void notifyBeforeNormalSave() {
+        LifecycleTestHooks hooks = lifecycleTestHooks;
+        if (hooks != null) {
+            hooks.beforeNormalSave();
+        }
+    }
+
+    private static void notifyBeforeLoadPublish(CountDownLatch completion) {
+        LifecycleTestHooks hooks = lifecycleTestHooks;
+        if (hooks != null) {
+            hooks.beforeLoadPublish(completion);
+        }
+    }
+
+    interface LifecycleTestHooks {
+        default void onShutdownOwnerStarted(CountDownLatch completion) {
+        }
+
+        default void onShutdownWaiterCaptured(CountDownLatch completion) {
+        }
+
+        default void onShutdownWaiterReleased(CountDownLatch completion) {
+        }
+
+        default void onShutdownWaiterInterrupted(CountDownLatch completion) {
+        }
+
+        default void beforeShutdownCompletion(CountDownLatch completion) {
+        }
+
+        default void beforeFinalSave() {
+        }
+
+        default void beforeNormalSave() {
+        }
+
+        default void beforeLoadPublish(CountDownLatch completion) {
         }
     }
 
